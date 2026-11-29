@@ -1,0 +1,81 @@
+#version 450
+#ifdef STORAGE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VT_T float16_t
+#define VT_LD(a, i) float(a[i])
+#define VT_ST(a, i, v) a[i] = float16_t(v)
+#else
+#define VT_T float
+#define VT_LD(a, i) (a[i])
+#define VT_ST(a, i, v) a[i] = (v)
+#endif
+
+// Tiled SGEMM: 16x16 threads, 64x64 output tile, 16-deep K slice.
+// fp32 accumulates; with STORAGE_F16 the inputs/output are half.
+// ta/tb select a transposed storage layout (row stride stays lda/ldb).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer ABuf { VT_T A[]; };
+layout(set = 0, binding = 1, std430) readonly buffer BBuf { VT_T B[]; };
+layout(set = 0, binding = 2, std430) buffer CBuf { VT_T C[]; };
+
+layout(push_constant) uniform PC {
+    uint M, N, K, lda, ldb, ldc, ta, tb, acc;
+} pc;
+
+shared float As[16][65];
+shared float Bs[16][65];
+
+void main() {
+    uint bm = gl_WorkGroupID.x * 64u;
+    uint bn = gl_WorkGroupID.y * 64u;
+    uint lm = gl_LocalInvocationID.x;
+    uint ln = gl_LocalInvocationID.y;
+    uint row0 = bm + lm * 4u;
+    uint col0 = bn + ln * 4u;
+
+    float c[4][4];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) c[i][j] = 0.0;
+
+    for (uint k0 = 0; k0 < pc.K; k0 += 16u) {
+        for (uint i = 0u; i < 4u; ++i) {
+            uint m = row0 + i;
+            uint k = k0 + ln;
+            float v = 0.0;
+            if (m < pc.M && k < pc.K)
+                v = (pc.ta != 0u) ? VT_LD(A, k * pc.lda + m) : VT_LD(A, m * pc.lda + k);
+            As[ln][lm * 4u + i] = v;
+        }
+        for (uint j = 0u; j < 4u; ++j) {
+            uint n = col0 + j;
+            uint k = k0 + lm;
+            float v = 0.0;
+            if (n < pc.N && k < pc.K)
+                v = (pc.tb != 0u) ? VT_LD(B, n * pc.ldb + k) : VT_LD(B, k * pc.ldb + n);
+            Bs[lm][ln * 4u + j] = v;
+        }
+        barrier();
+
+        for (uint t = 0u; t < 16u; ++t) {
+            float av[4], bv[4];
+            for (int i = 0; i < 4; ++i) av[i] = As[t][lm * 4u + i];
+            for (int j = 0; j < 4; ++j) bv[j] = Bs[t][ln * 4u + j];
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) c[i][j] += av[i] * bv[j];
+        }
+        barrier();
+    }
+
+    for (uint i = 0u; i < 4u; ++i) {
+        uint m = row0 + i;
+        if (m >= pc.M) continue;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint n = col0 + j;
+            if (n >= pc.N) continue;
+            uint idx = m * pc.ldc + n;
+            VT_ST(C, idx, (pc.acc != 0u) ? (VT_LD(C, idx) + c[i][j]) : c[i][j]);
+        }
+    }
+}

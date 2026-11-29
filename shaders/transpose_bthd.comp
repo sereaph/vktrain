@@ -1,0 +1,42 @@
+#version 450
+#ifdef STORAGE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VT_T float16_t
+#define VT_LD(a, i) float(a[i])
+#define VT_ST(a, i, v) a[i] = float16_t(v)
+#else
+#define VT_T float
+#define VT_LD(a, i) (a[i])
+#define VT_ST(a, i, v) a[i] = (v)
+#endif
+
+// [B,T,H,D] <-> [B,H,T,D] head transpose. dir=0: BTHD -> BHTD.
+// Dispatch: (ceil(D/128), T, B*H).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Src { VT_T srcData[]; };
+layout(set = 0, binding = 1, std430) buffer Dst { VT_T dstData[]; };
+
+layout(push_constant) uniform PC {
+    uint T;
+    uint H;
+    uint D;
+    uint dir;
+} pc;
+
+void main() {
+    uint dd = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    uint bh = gl_GlobalInvocationID.z;
+    if (dd >= pc.D) return;
+    uint b = bh / pc.H;
+    uint h = bh % pc.H;
+    uint bthd = ((b * pc.T + t) * pc.H + h) * pc.D + dd;
+    uint bhtd = ((bh * pc.T + t)) * pc.D + dd;
+    if (pc.dir == 0u) {
+        VT_ST(dstData, bhtd, VT_LD(srcData, bthd));
+    } else {
+        VT_ST(dstData, bthd, VT_LD(srcData, bhtd));
+    }
+}

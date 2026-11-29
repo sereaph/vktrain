@@ -1,0 +1,34 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake libvulkan-dev glslc spirv-tools mesa-vulkan-drivers
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Validate SPIR-V
+        run: |
+          for f in build/shaders/*.spv; do
+            spirv-val --target-env vulkan1.1 "$f"
+          done
+
+      - name: Tests
+        run: |
+          ./build/test_ops
+          ./build/train_mlp --steps 20
+          ./build/train_attn --steps 10

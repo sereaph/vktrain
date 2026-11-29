@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vktrain · 相册位置训练台</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#2b3440;--txt:#e6edf3;--mut:#8b949e;
+      --accent:#2dd4bf;--accent2:#f59e0b;--bad:#f87171;--good:#4ade80}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 -apple-system,"Noto Sans SC",sans-serif}
+.wrap{max-width:980px;margin:0 auto;padding:14px 14px 60px}
+header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:6px 0 14px}
+h1{font-size:18px;margin:0;font-weight:600}
+h1 span{color:var(--accent)}
+.pill{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:4px 10px;color:var(--mut);white-space:nowrap}
+.pill.on{color:var(--accent);border-color:#1f6f66}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.card h2{font-size:13px;margin:0 0 10px;color:var(--mut);font-weight:600;letter-spacing:.02em}
+label{display:block;font-size:12px;color:var(--mut);margin:8px 0 4px}
+input,select{width:100%;background:#0b1118;color:var(--txt);border:1px solid var(--line);
+  border-radius:8px;padding:8px 10px;font-size:14px;outline:none}
+input:focus,select:focus{border-color:var(--accent)}
+.row{display:flex;gap:8px}.row>*{flex:1}
+button{background:var(--accent);color:#04211d;border:0;border-radius:8px;padding:9px 12px;
+  font-size:14px;font-weight:600;cursor:pointer}
+button.ghost{background:transparent;color:var(--txt);border:1px solid var(--line)}
+button:disabled{opacity:.45;cursor:default}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
+.stat{background:#0b1118;border:1px solid var(--line);border-radius:8px;padding:8px}
+.stat b{display:block;font-size:16px}
+.stat span{font-size:11px;color:var(--mut)}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.metric{background:#0b1118;border:1px solid var(--line);border-radius:8px;padding:8px}
+.metric b{display:block;font-size:18px;color:var(--accent)}
+.metric span{font-size:11px;color:var(--mut)}
+.bar{height:8px;background:#0b1118;border-radius:99px;overflow:hidden;margin:10px 0}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),#38bdf8);transition:width .3s}
+canvas{width:100%;display:block;background:#0b1118;border:1px solid var(--line);border-radius:8px}
+pre{background:#0b1118;border:1px solid var(--line);border-radius:8px;padding:8px;margin:8px 0 0;
+  height:130px;overflow:auto;font:11px/1.45 ui-monospace,monospace;color:#9fb0c0;white-space:pre-wrap}
+.dev{font-size:11px;color:var(--mut);word-break:break-all;margin-top:6px}
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#23303d;color:var(--txt);
+  border:1px solid var(--line);padding:9px 14px;border-radius:9px;font-size:13px;opacity:0;transition:.2s;pointer-events:none;max-width:90%}
+.toast.show{opacity:1}
+.hint{font-size:11px;color:var(--mut);margin-top:6px}
+.full{grid-column:1/-1}
+@media(max-width:720px){.grid{grid-template-columns:1fr}.full{grid-column:auto}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>vktrain <span>相册位置训练台</span></h1>
+    <div class="pill" id="pill">初始化…</div>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>1 · 相册与位置</h2>
+      <label>照片目录（需在 App 设置里允许访问手机文件）</label>
+      <input id="path" value="sample_data" spellcheck="false">
+      <div class="row" style="margin-top:10px">
+        <button id="scanBtn" onclick="scan()">扫描目录</button>
+      </div>
+      <div class="stats">
+        <div class="stat"><b id="s-img">-</b><span>图片</span></div>
+        <div class="stat"><b id="s-gps">-</b><span>含 GPS</span></div>
+        <div class="stat"><b id="s-drop">-</b><span>清洗丢弃</span></div>
+        <div class="stat"><b id="s-train">-</b><span>训练集</span></div>
+        <div class="stat"><b id="s-val">-</b><span>验证集</span></div>
+        <div class="stat"><b id="s-class">-</b><span>网格类别</span></div>
+      </div>
+      <div class="hint">优先读 JPEG EXIF GPS，缺失时回退到目录内 manifest.csv。</div>
+    </section>
+
+    <section class="card">
+      <h2>2 · 清洗与数据管路</h2>
+      <div class="row">
+        <div><label>网格 N×N</label><input id="gridN" type="number" min="2" max="8" value="3"></div>
+        <div><label>每格最少样本</label><input id="minPerCell" type="number" min="1" value="2"></div>
+      </div>
+      <div class="row">
+        <div><label>验证集比例</label><input id="valSplit" type="number" step="0.05" min="0" max="0.5" value="0.2"></div>
+        <div><label>去重精度(度)</label><input id="dedupe" type="number" step="0.0001" value="0.0005"></div>
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:10px">
+        <input id="auto" type="checkbox" checked style="width:auto" onchange="toggleBounds()"> 自动取坐标范围
+      </label>
+      <div class="row">
+        <div><label>lat min</label><input id="latMin" value="-90" disabled></div>
+        <div><label>lat max</label><input id="latMax" value="90" disabled></div>
+      </div>
+      <div class="row">
+        <div><label>lon min</label><input id="lonMin" value="-180" disabled></div>
+        <div><label>lon max</label><input id="lonMax" value="180" disabled></div>
+      </div>
+      <button class="ghost" style="margin-top:10px;width:100%" onclick="apply()">应用清洗 / 重建</button>
+    </section>
+
+    <section class="card">
+      <h2>3 · 模型结构</h2>
+      <label>隐藏层（逗号分隔，最多 4 层）</label>
+      <input id="hidden" value="32,32" spellcheck="false">
+      <div class="row">
+        <div><label>激活</label><select id="activation"><option value="relu">ReLU</option><option value="gelu">GELU</option></select></div>
+        <div><label>精度</label><select id="fp16"><option value="0">fp32</option><option value="1">fp16 存储</option></select></div>
+      </div>
+      <div class="row">
+        <div><label>学习率</label><input id="lr" type="number" step="0.001" value="0.003"></div>
+        <div><label>batch</label><input id="batch" type="number" min="1" value="32"></div>
+      </div>
+      <div class="row">
+        <div><label>epochs</label><input id="epochs" type="number" min="1" value="40"></div>
+        <div><label>seed</label><input id="seed" type="number" value="7"></div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="trainBtn" onclick="train()">开始训练</button>
+        <button id="stopBtn" class="ghost" onclick="stop()" disabled>停止</button>
+      </div>
+      <div class="hint">输入是缩略图颜色/直方图等 22 维统计特征，输出是所在网格类别。</div>
+    </section>
+
+    <section class="card">
+      <h2>4 · 训练监控</h2>
+      <div class="bar"><i id="prog"></i></div>
+      <div class="metrics">
+        <div class="metric"><b id="m-loss">-</b><span>train loss</span></div>
+        <div class="metric"><b id="m-vloss">-</b><span>val loss</span></div>
+        <div class="metric"><b id="m-acc">-</b><span>val acc</span></div>
+        <div class="metric"><b id="m-ms">-</b><span>ms / step</span></div>
+        <div class="metric"><b id="m-ips">-</b><span>img / s</span></div>
+        <div class="metric"><b id="m-peak">-</b><span>峰值 MiB</span></div>
+      </div>
+      <div class="dev" id="dev">-</div>
+      <pre id="log">等待扫描…</pre>
+    </section>
+
+    <section class="card full">
+      <h2>位置散点（颜色=类别，实心=训练，空心=验证）</h2>
+      <canvas id="map" height="230"></canvas>
+    </section>
+
+    <section class="card full">
+      <h2>Loss 曲线</h2>
+      <canvas id="lossChart" height="190"></canvas>
+    </section>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let MAP = [], HIST = [], lastLog = "", lastHistLen = -1;
+let summary = null;
+
+function toast(msg, ms = 2600) {
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('show'), ms);
+}
+function num(id) { return parseFloat($(id).value); }
+function payload() {
+  return {
+    path: $('path').value,
+    gridN: $('gridN').value, minPerCell: $('minPerCell').value,
+    valSplit: $('valSplit').value, dedupe: $('dedupe').value,
+    autoBounds: $('auto').checked ? '1' : '0',
+    latMin: $('latMin').value, latMax: $('latMax').value,
+    lonMin: $('lonMin').value, lonMax: $('lonMax').value,
+    hidden: $('hidden').value, activation: $('activation').value,
+    lr: $('lr').value, batch: $('batch').value, epochs: $('epochs').value,
+    seed: $('seed').value, fp16: $('fp16').value
+  };
+}
+async function post(url, data) {
+  const r = await fetch(url, {method: 'POST',
+    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+    body: new URLSearchParams(data).toString()});
+  return await r.json();
+}
+function toggleBounds() {
+  const auto = $('auto').checked;
+  for (const id of ['latMin', 'latMax', 'lonMin', 'lonMax']) $(id).disabled = auto;
+}
+function setSummary(s) {
+  if (!s) return;
+  summary = s;
+  $('s-img').textContent = s.images ?? '-';
+  $('s-gps').textContent = s.withGps ?? '-';
+  $('s-drop').textContent = s.dropped ?? '-';
+  $('s-train').textContent = s.train ?? '-';
+  $('s-val').textContent = s.val ?? '-';
+  $('s-class').textContent = s.classes ?? '-';
+}
+function setPoints(p) { MAP = p || []; drawMap(); }
+
+async function scan() {
+  const b = $('scanBtn'); b.disabled = true; b.textContent = '扫描中…';
+  try {
+    const r = await post('/api/scan', {path: $('path').value});
+    if (!r.ok) toast(r.error || '扫描失败');
+    else { setSummary(r.summary); setPoints(r.points); toast(`扫描 ${r.scanned} 张，含 GPS ${r.gps} 张`); }
+  } catch (e) { toast('请求失败: ' + e); }
+  b.disabled = false; b.textContent = '扫描目录';
+}
+async function apply() {
+  try {
+    const r = await post('/api/apply', payload());
+    if (!r.ok) toast(r.error || '重建失败');
+    else { setSummary(r.summary); setPoints(r.points); toast('数据管路已更新'); }
+  } catch (e) { toast('请求失败: ' + e); }
+}
+async function train() {
+  try {
+    const r = await post('/api/train', payload());
+    if (!r.ok) toast(r.error || '无法开始训练');
+    else { HIST = []; lastHistLen = -1; toast('训练已开始'); refresh(); }
+  } catch (e) { toast('请求失败: ' + e); }
+}
+async function stop() {
+  try { await post('/api/stop', {}); toast('已请求停止'); } catch (e) {}
+}
+
+function fit(c) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 600, h = parseInt(c.getAttribute('height')) || 200;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+    c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return {ctx, w, h};
+}
+function drawMap() {
+  const c = $('map'); const {ctx, w, h} = fit(c);
+  ctx.fillStyle = '#8b949e'; ctx.font = '12px sans-serif';
+  if (!MAP.length) { ctx.fillText('暂无数据，先扫描目录', 12, 24); return; }
+  let latMin = 1e9, latMax = -1e9, lonMin = 1e9, lonMax = -1e9;
+  for (const p of MAP) { latMin = Math.min(latMin, p[0]); latMax = Math.max(latMax, p[0]);
+    lonMin = Math.min(lonMin, p[1]); lonMax = Math.max(lonMax, p[1]); }
+  if (latMax - latMin < 1e-6) { latMin -= 1e-4; latMax += 1e-4; }
+  if (lonMax - lonMin < 1e-6) { lonMin -= 1e-4; lonMax += 1e-4; }
+  const pad = 22;
+  const px = lon => pad + (lon - lonMin) / (lonMax - lonMin) * (w - 2 * pad);
+  const py = lat => h - pad - (lat - latMin) / (latMax - latMin) * (h - 2 * pad);
+  const cols = ['#2dd4bf', '#f59e0b', '#60a5fa', '#f472b6', '#a78bfa', '#f87171', '#4ade80', '#facc15'];
+  for (const p of MAP) {
+    const x = px(p[1]), y = py(p[0]), col = cols[p[2] % cols.length];
+    ctx.beginPath();
+    if (p[3] === 0) { ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fillStyle = col; ctx.fill(); }
+    else { ctx.rect(x - 3.5, y - 3.5, 7, 7); ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.stroke(); }
+  }
+  ctx.fillStyle = '#8b949e'; ctx.font = '11px monospace';
+  ctx.fillText(`lat ${latMin.toFixed(4)} … ${latMax.toFixed(4)}`, pad, 14);
+  ctx.fillText(`lon ${lonMin.toFixed(4)} … ${lonMax.toFixed(4)}`, pad, h - 6);
+}
+function drawLoss() {
+  const c = $('lossChart'); const {ctx, w, h} = fit(c);
+  ctx.font = '11px monospace'; ctx.fillStyle = '#8b949e';
+  if (!HIST.length) { ctx.fillText('等待训练…', 12, 22); return; }
+  const pad = 30;
+  let maxV = 0.05;
+  for (const p of HIST) maxV = Math.max(maxV, p.train, p.val);
+  maxV *= 1.15;
+  const n = HIST.length;
+  const x = i => pad + (n === 1 ? 0 : i / (n - 1)) * (w - 2 * pad);
+  const y = v => h - pad - (v / maxV) * (h - 2 * pad);
+  ctx.strokeStyle = '#2b3440'; ctx.lineWidth = 1;
+  for (let g = 0; g <= 4; ++g) {
+    const yy = pad + g / 4 * (h - 2 * pad);
+    ctx.beginPath(); ctx.moveTo(pad, yy); ctx.lineTo(w - pad, yy); ctx.stroke();
+  }
+  const line = (key, color) => {
+    ctx.beginPath(); ctx.strokeStyle = color; ctx.lineWidth = 2;
+    HIST.forEach((p, i) => { const X = x(i), Y = y(p[key]); i ? ctx.lineTo(X, Y) : ctx.moveTo(X, Y); });
+    ctx.stroke();
+  };
+  line('train', '#2dd4bf'); line('val', '#f59e0b');
+  ctx.fillStyle = '#8b949e';
+  ctx.fillText(`max ${maxV.toFixed(2)}`, 4, 14);
+  ctx.fillStyle = '#2dd4bf'; ctx.fillText('train', w - 110, 14);
+  ctx.fillStyle = '#f59e0b'; ctx.fillText('val', w - 55, 14);
+}
+
+function update(s) {
+  const running = !!s.running;
+  const pill = $('pill');
+  pill.textContent = running ? `训练 ${s.epoch}/${s.epochs}` : (s.backend || 'idle');
+  pill.classList.toggle('on', running);
+  $('m-loss').textContent = s.trainLoss ? s.trainLoss.toFixed(4) : '-';
+  $('m-vloss').textContent = s.valLoss ? s.valLoss.toFixed(4) : '-';
+  $('m-acc').textContent = s.valAcc ? (s.valAcc * 100).toFixed(1) + '%' : '-';
+  $('m-ms').textContent = s.msStep ? s.msStep.toFixed(2) : '-';
+  $('m-ips').textContent = s.imgPerSec ? s.imgPerSec.toFixed(0) : '-';
+  $('m-peak').textContent = s.peakMB ? s.peakMB.toFixed(2) : '-';
+  $('prog').style.width = Math.max(0, Math.min(1, s.progress || 0)) * 100 + '%';
+  $('dev').textContent = (s.device && s.device !== '-') ? s.device : '';
+  setSummary({images: s.images, withGps: s.withGps, dropped: s.dropped,
+    classes: s.classes, train: s.trainN, val: s.valN});
+  $('trainBtn').disabled = running;
+  $('stopBtn').disabled = !running;
+  if (s.history && s.history.length !== lastHistLen) {
+    HIST = s.history; lastHistLen = HIST.length; drawLoss();
+  }
+  if (s.log && s.log.length) {
+    const txt = s.log.join('\n');
+    if (txt !== lastLog) {
+      const el = $('log'); el.textContent = txt;
+      el.scrollTop = el.scrollHeight; lastLog = txt;
+    }
+  }
+}
+async function refresh() {
+  try { update(await (await fetch('/api/status')).json()); } catch (e) {}
+}
+async function init() {
+  toggleBounds();
+  try {
+    const pts = await (await fetch('/api/points')).json();
+    if (pts && pts.length) setPoints(pts);
+  } catch (e) {}
+  refresh();
+  setInterval(refresh, 700);
+  window.addEventListener('resize', () => { drawMap(); drawLoss(); });
+}
+init();
+</script>
+</body>
+</html>

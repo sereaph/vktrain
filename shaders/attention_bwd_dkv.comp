@@ -1,0 +1,135 @@
+#version 450
+#ifdef STORAGE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VT_T float16_t
+#define VT_LD(a, i) float(a[i])
+#define VT_ST(a, i, v) a[i] = float16_t(v)
+#else
+#define VT_T float
+#define VT_LD(a, i) (a[i])
+#define VT_ST(a, i, v) a[i] = (v)
+#endif
+
+// Tiled backward for dK/dV: one workgroup owns BC=8 key rows and streams query
+// blocks (BR=4 rows). dK/dV stay in shared memory across all query blocks, so
+// no atomics and no extra reduction pass.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Q { VT_T q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer K { VT_T k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer V { VT_T v[]; };
+layout(set = 0, binding = 3, std430) readonly buffer DO { VT_T dout[]; };
+layout(set = 0, binding = 4, std430) readonly buffer LSE { float lse[]; };
+layout(set = 0, binding = 5, std430) readonly buffer Delta { float delta[]; };
+layout(set = 0, binding = 6, std430) buffer DK { VT_T dk[]; };
+layout(set = 0, binding = 7, std430) buffer DV { VT_T dv[]; };
+
+layout(push_constant) uniform PC {
+    uint T;
+    uint S;
+    uint D;
+    uint causal;
+    float scale;
+} pc;
+
+layout(constant_id = 0) const uint BR = 4u;
+layout(constant_id = 1) const uint BC = 8u;
+
+shared float qt[BR][132];
+shared float dt[BR][132];
+shared float dka[BC][132];
+shared float dva[BC][132];
+shared float st[BR][BC];
+shared float pt[BR][BC];
+shared float lseS[BR];
+shared float deltaS[BR];
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint sblocks = (pc.S + BC - 1u) / BC;
+    uint bh = wg / sblocks;
+    uint s0 = (wg % sblocks) * BC;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint qbase = bh * pc.T * pc.D;
+    uint kvbase = bh * pc.S * pc.D;
+
+    for (uint idx = tid; idx < BC * pc.D; idx += 128u) {
+        uint j = idx / pc.D;
+        uint d = idx % pc.D;
+        dka[j][d] = 0.0;
+        dva[j][d] = 0.0;
+    }
+    barrier();
+
+    for (uint q0 = 0; q0 < pc.T; q0 += BR) {
+        if (pc.causal != 0u && q0 + BR - 1u < s0) continue;
+
+        for (uint idx = tid; idx < BR * pc.D; idx += 128u) {
+            uint i = idx / pc.D;
+            uint d = idx % pc.D;
+            uint qr = q0 + i;
+            if (qr < pc.T) {
+                qt[i][d] = VT_LD(q, qbase + qr * pc.D + d);
+                dt[i][d] = VT_LD(dout, qbase + qr * pc.D + d);
+            } else {
+                qt[i][d] = 0.0;
+                dt[i][d] = 0.0;
+            }
+        }
+        if (tid < BR) {
+            uint qr = q0 + tid;
+            lseS[tid] = qr < pc.T ? lse[bh * pc.T + qr] : 0.0;
+            deltaS[tid] = qr < pc.T ? delta[bh * pc.T + qr] : 0.0;
+        }
+        barrier();
+
+        for (uint pair = tid; pair < BR * BC; pair += 128u) {
+            uint i = pair / BC;
+            uint j = pair % BC;
+            uint s = s0 + j;
+            uint qr = q0 + i;
+            float qk = 0.0;
+            float dov = 0.0;
+            if (qr < pc.T && s < pc.S) {
+                uint krow = kvbase + s * pc.D;
+                for (uint d = 0; d < pc.D; ++d) {
+                    qk += qt[i][d] * VT_LD(k, krow + d);
+                    dov += dt[i][d] * VT_LD(v, krow + d);
+                }
+            }
+            float p = 0.0;
+            if (qr < pc.T && s < pc.S && (pc.causal == 0u || s <= qr)) {
+                p = exp(qk * pc.scale - lseS[i]);
+            }
+            pt[i][j] = p;
+            st[i][j] = p * (dov - deltaS[i]);
+        }
+        barrier();
+
+        for (uint idx = tid; idx < BC * pc.D; idx += 128u) {
+            uint j = idx / pc.D;
+            uint d = idx % pc.D;
+            float ak = dka[j][d];
+            float av = dva[j][d];
+            for (uint i = 0; i < BR; ++i) {
+                ak += st[i][j] * qt[i][d];
+                av += pt[i][j] * dt[i][d];
+            }
+            dka[j][d] = ak;
+            dva[j][d] = av;
+        }
+        barrier();
+    }
+
+    for (uint idx = tid; idx < BC * pc.D; idx += 128u) {
+        uint j = idx / pc.D;
+        uint d = idx % pc.D;
+        uint s = s0 + j;
+        if (s < pc.S) {
+            VT_ST(dk, kvbase + s * pc.D + d, dka[j][d] * pc.scale);
+            VT_ST(dv, kvbase + s * pc.D + d, dva[j][d]);
+        }
+    }
+}

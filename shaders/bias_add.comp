@@ -1,0 +1,29 @@
+#version 450
+#ifdef STORAGE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VT_T float16_t
+#define VT_LD(a, i) float(a[i])
+#define VT_ST(a, i, v) a[i] = float16_t(v)
+#else
+#define VT_T float
+#define VT_LD(a, i) (a[i])
+#define VT_ST(a, i, v) a[i] = (v)
+#endif
+
+// y[i] = x[i] + bias[i % N], N = last dimension.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer X { VT_T x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Bias { VT_T b[]; };
+layout(set = 0, binding = 2, std430) buffer Y { VT_T y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint N;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) VT_ST(y, i, VT_LD(x, i) + VT_LD(b, i % pc.N));
+}

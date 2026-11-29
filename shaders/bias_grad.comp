@@ -1,0 +1,31 @@
+#version 450
+#ifdef STORAGE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VT_T float16_t
+#define VT_LD(a, i) float(a[i])
+#define VT_ST(a, i, v) a[i] = float16_t(v)
+#else
+#define VT_T float
+#define VT_LD(a, i) (a[i])
+#define VT_ST(a, i, v) a[i] = (v)
+#endif
+
+// db[j] += sum_r dy[r][j], one thread per column (no float atomics needed).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer DY { VT_T dy[]; };
+layout(set = 0, binding = 1, std430) buffer DB { VT_T db[]; };
+
+layout(push_constant) uniform PC {
+    uint N;
+    uint rows;
+} pc;
+
+void main() {
+    uint j = gl_GlobalInvocationID.x;
+    if (j >= pc.N) return;
+    float sum = 0.0;
+    for (uint r = 0; r < pc.rows; ++r) sum += VT_LD(dy, r * pc.N + j);
+    VT_ST(db, j, VT_LD(db, j) + sum);
+}

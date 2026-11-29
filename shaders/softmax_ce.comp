@@ -1,0 +1,118 @@
+#version 450
+#ifdef STORAGE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VT_T float16_t
+#define VT_LD(a, i) float(a[i])
+#define VT_ST(a, i, v) a[i] = float16_t(v)
+#else
+#define VT_T float
+#define VT_LD(a, i) (a[i])
+#define VT_ST(a, i, v) a[i] = (v)
+#endif
+
+#ifdef USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+// One workgroup per row: max, sum(exp), dlogits = (softmax - onehot)/B.
+// Row losses go to rowloss[]; reduce_sum.comp folds them into a scalar.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Targets { int targets[]; };
+layout(set = 0, binding = 2, std430) buffer DLogits { float dlogits[]; };
+layout(set = 0, binding = 3, std430) buffer RowLoss { float rowloss[]; };
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint V;
+    float invB;
+} pc;
+
+shared float red[256];
+
+float block_max(float v) {
+#ifdef USE_SUBGROUP
+    float s = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        float total = -3.0e38;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) total = max(total, red[i]);
+        red[0] = total;
+    }
+    barrier();
+    float r0 = red[0];
+    barrier();
+    return r0;
+#else
+    uint tid = gl_LocalInvocationID.x;
+    red[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        float other = (tid < s) ? red[tid + s] : -3.0e38;
+        barrier();
+        if (tid < s) red[tid] = max(red[tid], other);
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+#endif
+}
+
+float block_sum(float v) {
+#ifdef USE_SUBGROUP
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) total += red[i];
+        red[0] = total;
+    }
+    barrier();
+    float r0 = red[0];
+    barrier();
+    return r0;
+#else
+    uint tid = gl_LocalInvocationID.x;
+    red[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        float other = (tid < s) ? red[tid + s] : 0.0;
+        barrier();
+        if (tid < s) red[tid] += other;
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+#endif
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.V;
+
+    float m = -3.0e38;
+    for (uint j = tid; j < pc.V; j += 256u) m = max(m, logits[base + j]);
+    m = block_max(m);
+
+    float sum = 0.0;
+    for (uint j = tid; j < pc.V; j += 256u) sum += exp(logits[base + j] - m);
+    sum = block_sum(sum);
+
+    float logz = log(sum) + m;
+    int t = targets[row];
+    if (tid == 0u) rowloss[row] = -(logits[base + uint(t)] - logz);
+
+    for (uint j = tid; j < pc.V; j += 256u) {
+        float p = exp(logits[base + j] - logz) * pc.invB;
+        if (int(j) == t) p -= pc.invB;
+        dlogits[base + j] = p;
+    }
+}

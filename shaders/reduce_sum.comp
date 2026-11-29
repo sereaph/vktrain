@@ -1,0 +1,45 @@
+#version 450
+#ifdef USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+// dst[0] += sum(src[0..n)) * scale, single workgroup.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Src { float s[]; };
+layout(set = 0, binding = 1, std430) buffer Dst { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    float scale;
+} pc;
+
+shared float red[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float sum = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) sum += s[i];
+
+#ifdef USE_SUBGROUP
+    sum = subgroupAdd(sum);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = sum;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) total += red[i];
+        d[0] += total * pc.scale;
+    }
+#else
+    red[tid] = sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        float other = (tid < stride) ? red[tid + stride] : 0.0;
+        barrier();
+        if (tid < stride) red[tid] += other;
+        barrier();
+    }
+    if (tid == 0u) d[0] += red[0] * pc.scale;
+#endif
+}

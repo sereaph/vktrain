@@ -1,0 +1,12 @@
+build/
+build-*/
+*.spv
+*.o
+*.a
+compile_commands.json
+
+sample_data/
+.cache/
+.DS_Store
+*.zip
+*.swp

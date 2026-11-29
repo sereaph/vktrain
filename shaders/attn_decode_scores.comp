@@ -1,0 +1,40 @@
+#version 450
+#ifdef STORAGE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VT_T float16_t
+#define VT_LD(a, i) float(a[i])
+#define VT_ST(a, i, v) a[i] = float16_t(v)
+#else
+#define VT_T float
+#define VT_LD(a, i) (a[i])
+#define VT_ST(a, i, v) a[i] = (v)
+#endif
+
+// Decode step 1/2: scores for one query token against the KV cache.
+// One thread per (batch*head, cache position), fp32 score buffer.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Q { VT_T q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer KC { VT_T kc[]; };
+layout(set = 0, binding = 2, std430) buffer Scores { float scores[]; };
+
+layout(push_constant) uniform PC {
+    uint LEN;
+    uint CAP;
+    uint D;
+    float scale;
+    uint total;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.total) return;
+    uint bh = idx / pc.LEN;
+    uint s = idx % pc.LEN;
+    uint qbase = bh * pc.D;
+    uint kbase = (bh * pc.CAP + s) * pc.D;
+    float dot = 0.0;
+    for (uint d = 0; d < pc.D; ++d) dot += VT_LD(q, qbase + d) * VT_LD(kc, kbase + d);
+    scores[bh * pc.CAP + s] = dot * pc.scale;
+}

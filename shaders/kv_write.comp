@@ -1,0 +1,40 @@
+#version 450
+#ifdef STORAGE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VT_T float16_t
+#define VT_LD(a, i) float(a[i])
+#define VT_ST(a, i, v) a[i] = float16_t(v)
+#else
+#define VT_T float
+#define VT_LD(a, i) (a[i])
+#define VT_ST(a, i, v) a[i] = (v)
+#endif
+
+// Copy new K/V tokens into the cache at [pos, pos+S).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer K { VT_T k[]; };
+layout(set = 0, binding = 1, std430) readonly buffer V { VT_T v[]; };
+layout(set = 0, binding = 2, std430) buffer KC { VT_T kc[]; };
+layout(set = 0, binding = 3, std430) buffer VC { VT_T vc[]; };
+
+layout(push_constant) uniform PC {
+    uint S;
+    uint D;
+    uint CAP;
+    uint POS;
+    uint total;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.total) return;
+    uint bh = idx / (pc.S * pc.D);
+    uint rem = idx % (pc.S * pc.D);
+    uint s = rem / pc.D;
+    uint d = rem % pc.D;
+    uint dst = (bh * pc.CAP + pc.POS + s) * pc.D + d;
+    VT_ST(kc, dst, VT_LD(k, idx));
+    VT_ST(vc, dst, VT_LD(v, idx));
+}

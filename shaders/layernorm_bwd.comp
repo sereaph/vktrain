@@ -1,0 +1,89 @@
+#version 450
+#ifdef STORAGE_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define VT_T float16_t
+#define VT_LD(a, i) float(a[i])
+#define VT_ST(a, i, v) a[i] = float16_t(v)
+#else
+#define VT_T float
+#define VT_LD(a, i) (a[i])
+#define VT_ST(a, i, v) a[i] = (v)
+#endif
+
+#ifdef USE_SUBGROUP
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+// LayerNorm dx: one workgroup per row.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer X { VT_T x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer DY { VT_T dy[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Gamma { VT_T gamma[]; };
+layout(set = 0, binding = 3, std430) readonly buffer Mean { float meanBuf[]; };
+layout(set = 0, binding = 4, std430) readonly buffer Rstd { float rstdBuf[]; };
+layout(set = 0, binding = 5, std430) buffer DX { VT_T dx[]; };
+
+layout(push_constant) uniform PC { uint N; } pc;
+
+shared float red[256];
+
+float block_sum(float v) {
+#ifdef USE_SUBGROUP
+    float s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) total += red[i];
+        red[0] = total;
+    }
+    barrier();
+    float r0 = red[0];
+    barrier();
+    return r0;
+#else
+    uint tid = gl_LocalInvocationID.x;
+    red[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        float other = (tid < s) ? red[tid + s] : 0.0;
+        barrier();
+        if (tid < s) red[tid] += other;
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+#endif
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.N;
+    const float mu = meanBuf[row];
+    const float rstd = rstdBuf[row];
+
+    float a = 0.0;
+    float b = 0.0;
+    for (uint j = tid; j < pc.N; j += 256u) {
+        const float xh = (VT_LD(x, base + j) - mu) * rstd;
+        const float g = VT_LD(gamma, j);
+        const float dyv = VT_LD(dy, base + j);
+        a += dyv * g;
+        b += dyv * g * xh;
+    }
+    const float sumA = block_sum(a);
+    const float sumB = block_sum(b);
+    const float invN = 1.0 / float(pc.N);
+
+    for (uint j = tid; j < pc.N; j += 256u) {
+        const float xh = (VT_LD(x, base + j) - mu) * rstd;
+        const float g = VT_LD(gamma, j);
+        const float dyv = VT_LD(dy, base + j);
+        VT_ST(dx, base + j, rstd * (dyv * g - (sumA + xh * sumB) * invN));
+    }
+}
